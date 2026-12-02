@@ -1,3 +1,45 @@
+"""SRv6 lab whose topology is read from a YAML file.
+
+Builds the SRv6 lab described by ``topologies/srv6.yaml`` (or a file passed on
+the command line): an OSPFv3/FRR underlay with SRv6 as the data plane.  Nodes,
+links, locator SIDs and encapsulation policies are declarative; ``YamlSRv6Topo``
+only translates them into ipmininet objects.
+
+Schema
+------
+``hosts``
+    ``{name, use_v4?, use_v6?}``  (``use_v4`` defaults to ``false``)
+``routers``
+    ``{name, use_v4?, use_v6?, loopback?, ospf6?, sids?}``.  ``use_v4``
+    defaults to ``false``: the lab is IPv6-only, so no IPv4 addresses or
+    OSPFv2 daemon are configured.  ``loopback`` is the CIDR locator that
+    carries the router's SIDs; it is required when ``sids`` is non-empty and
+    every SID must fall inside it.  ``ospf6`` (default ``true``) controls
+    whether the OSPFv3 daemon runs.  ``sids`` entries are
+    ``{address, behavior?, to?, cost?}`` where ``behavior`` is one of
+    ``end.dx6`` (default; needs ``to``), ``end`` (transit waypoint) or
+    ``end.x`` (cross-connect; needs ``to``).
+``links``
+    ``[a, b]`` or ``{nodes: [a, b], options: {...}}``; ``options`` is passed
+    verbatim to ``IPTopo.addLink``.
+``policies``
+    ``{node, to, via, mode?, cost?}``.  ``node`` is the ingress router,
+    ``to`` a destination node and ``via`` a non-empty list of waypoints: router
+    names (each must own exactly one ``end`` SID) or IPv6 SID literals defined
+    in the topology.  The controller computes the segment list as the ``via``
+    SIDs followed by the destination's terminal SID; ``mode`` is ``encap``
+    (default) or ``inline``.  Explicit segment lists are only accepted in
+    ``srctl`` policy documents (the ``through`` key), not in the topology.
+
+The lab installs local SIDs during ``post_build()``; ingress encapsulation
+policies are owned by the in-process SRv6 controller (``src/srctl``), which
+loads the YAML ``policies`` as its baseline.  Runtime policy changes are applied
+from YAML/JSON documents with ``srctl apply -f <file>``.
+
+Run as root (``make run``) to start the lab, or pass ``--check`` to parse and
+validate a file without root.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -5,7 +47,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from ipaddress import IPv6Address, IPv6Network
+from ipaddress import IPv6Network
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,13 +55,13 @@ import yaml
 from ipmininet.cli import IPCLI
 from ipmininet.ipnet import IPNet
 from ipmininet.iptopo import IPTopo
-from ipmininet.router.config import OSPF6
+from ipmininet.router.config import OSPF, OSPF6, RouterConfig
 from ipmininet.srv6 import (
     LocalSIDTable,
-    SRv6Encap,
     SRv6EndDX6Function,
     SRv6EndFunction,
     SRv6EndXFunction,
+    enable_srv6,
 )
 from mako.lookup import TemplateLookup
 
@@ -86,6 +128,7 @@ class Sid:
 @dataclass(frozen=True, slots=True)
 class Node:
     name: str
+    use_v4: bool = False
     use_v6: bool = True
 
 
@@ -111,7 +154,7 @@ class Link:
 class Policy:
     node: str
     to: str
-    through: tuple[str, ...]
+    via: tuple[str, ...]
     mode: str = "encap"
     cost: int = 1
 
@@ -210,6 +253,8 @@ def _parse_sid(raw: Any, where: str) -> Sid:
 def _parse_router(raw: Any, where: str) -> Router:
     mapping = _as_mapping(raw, where)
     name = _str_field(mapping, "name", where)
+    use_v4 = _bool_field(mapping, "use_v4", where, False)
+    use_v6 = _bool_field(mapping, "use_v6", where, True)
     loopback = _opt_str_field(mapping, "loopback", where)
     if loopback is not None:
         try:
@@ -226,9 +271,15 @@ def _parse_router(raw: Any, where: str) -> Router:
         raise TopologyError(
             f"{where}: router {name!r} defines 'sids' but has no 'loopback' locator"
         )
+    if not use_v6 and (sids or loopback is not None):
+        raise TopologyError(
+            f"{where}: router {name!r} has 'use_v6: false' but defines IPv6 "
+            "locators or SIDs"
+        )
     return Router(
         name=name,
-        use_v6=_bool_field(mapping, "use_v6", where, True),
+        use_v4=use_v4,
+        use_v6=use_v6,
         loopback=loopback,
         ospf6=_bool_field(mapping, "ospf6", where, True),
         sids=sids,
@@ -239,6 +290,7 @@ def _parse_host(raw: Any, where: str) -> Host:
     mapping = _as_mapping(raw, where)
     return Host(
         name=_str_field(mapping, "name", where),
+        use_v4=_bool_field(mapping, "use_v4", where, False),
         use_v6=_bool_field(mapping, "use_v6", where, True),
     )
 
@@ -248,7 +300,9 @@ def _parse_link(raw: Any, where: str) -> Link:
         mapping: Mapping[str, Any] = {"nodes": cast("list[Any]", raw)}
     else:
         mapping = _as_mapping(raw, where)
-    nodes = _as_sequence(mapping.get("nodes"), f"{where}.nodes")
+    if "nodes" not in mapping:
+        raise TopologyError(f"{where}: missing required key 'nodes'")
+    nodes = _as_sequence(mapping["nodes"], f"{where}.nodes")
     if len(nodes) != 2:
         raise TopologyError(f"{where}.nodes: expected exactly two node names")
     first = _as_str(nodes[0], f"{where}.nodes[0]")
@@ -259,12 +313,17 @@ def _parse_link(raw: Any, where: str) -> Link:
 
 def _parse_policy(raw: Any, where: str) -> Policy:
     mapping = _as_mapping(raw, where)
-    through = _as_sequence(mapping.get("through"), f"{where}.through")
-    if not through:
-        raise TopologyError(f"{where}.through: at least one segment is required")
-    segments = tuple(
-        _as_str(segment, f"{where}.through[{index}]")
-        for index, segment in enumerate(through)
+    if "through" in mapping:
+        raise TopologyError(
+            f"{where}.through: topology policies use 'via' (router names or "
+            "SID literals); 'through' is only accepted in srctl policy documents"
+        )
+    via = _as_sequence(mapping.get("via"), f"{where}.via")
+    if not via:
+        raise TopologyError(f"{where}.via: at least one waypoint is required")
+    waypoints = tuple(
+        _as_str(item, f"{where}.via[{index}]")
+        for index, item in enumerate(via)
     )
     mode = _opt_str_field(mapping, "mode", where) or "encap"
     if mode not in _SRV6_MODES:
@@ -274,7 +333,7 @@ def _parse_policy(raw: Any, where: str) -> Policy:
     return Policy(
         node=_str_field(mapping, "node", where),
         to=_str_field(mapping, "to", where),
-        through=segments,
+        via=waypoints,
         mode=mode,
         cost=_int_field(mapping, "cost", where, 1),
     )
@@ -282,6 +341,39 @@ def _parse_policy(raw: Any, where: str) -> Policy:
 
 def _parse_list(raw: Any, key: str, where: str) -> list[Any]:
     return _as_sequence(raw, f"{where}.{key}")
+
+
+def _via_address(
+    routers: Mapping[str, Router], waypoint: str
+) -> IPv6Network | None:
+    """Prefix a ``via`` entry resolves to (a router name means its 'end' SID)."""
+    if waypoint in routers:
+        ends = [sid for sid in routers[waypoint].sids if sid.behavior == "end"]
+        return IPv6Network(ends[0].address) if len(ends) == 1 else None
+    try:
+        return IPv6Network(waypoint)
+    except ValueError:
+        return None
+
+
+def _terminal_address(
+    topology: Topology, routers: Mapping[str, Router], policy: Policy
+) -> IPv6Network | None:
+    """SID that delivers to the policy destination, when it can be determined."""
+    decaps = [
+        sid
+        for router in topology.routers
+        for sid in router.sids
+        if sid.behavior == "end.dx6" and sid.to == policy.to
+    ]
+    if len(decaps) == 1:
+        return IPv6Network(decaps[0].address)
+    destination = routers.get(policy.to)
+    if destination is not None:
+        ends = [sid for sid in destination.sids if sid.behavior == "end"]
+        if len(ends) == 1:
+            return IPv6Network(ends[0].address)
+    return None
 
 
 def _validate(topology: Topology) -> None:
@@ -293,12 +385,21 @@ def _validate(topology: Topology) -> None:
     if not topology.routers:
         raise TopologyError("the topology must define at least one router")
 
-    known = set(names)
-    routers = {router.name for router in topology.routers}
+    for node in (*topology.routers, *topology.hosts):
+        if not node.use_v4 and not node.use_v6:
+            raise TopologyError(f"node {node.name!r} has neither IPv4 nor IPv6")
+
+    nodes: dict[str, Node] = {
+        node.name: node for node in (*topology.routers, *topology.hosts)
+    }
+    routers = {router.name: router for router in topology.routers}
 
     for link in topology.links:
+        first, second = link.nodes
+        if first == second:
+            raise TopologyError(f"link: node {first!r} cannot be linked to itself")
         for node in link.nodes:
-            if node not in known:
+            if node not in nodes:
                 raise TopologyError(f"link references unknown node {node!r}")
 
     for router in topology.routers:
@@ -308,10 +409,17 @@ def _validate(topology: Topology) -> None:
             else None
         )
         for sid in router.sids:
-            if sid.to is not None and sid.to not in known:
-                raise TopologyError(
-                    f"router {router.name!r}: SID {sid.address} targets unknown node {sid.to!r}"
-                )
+            if sid.to is not None:
+                if sid.to not in nodes:
+                    raise TopologyError(
+                        f"router {router.name!r}: SID {sid.address} targets "
+                        f"unknown node {sid.to!r}"
+                    )
+                if not nodes[sid.to].use_v6:
+                    raise TopologyError(
+                        f"router {router.name!r}: SID {sid.address} targets "
+                        f"{sid.to!r}, which has 'use_v6: false'"
+                    )
             # A SID is only reachable through its router's LocalSIDTable, which
             # matches the loopback locator: outside of it the endpoint is never
             # hit and the SRv6 route silently does nothing.
@@ -321,22 +429,85 @@ def _validate(topology: Topology) -> None:
                     f"loopback locator {router.loopback}"
                 )
 
+    sid_addresses = {
+        IPv6Network(sid.address).network_address
+        for router in topology.routers
+        for sid in router.sids
+    }
+
     for policy in topology.policies:
-        if policy.node not in routers:
+        source = routers.get(policy.node)
+        if source is None:
             raise TopologyError(f"policy: {policy.node!r} is not a router")
-        if policy.to not in known:
+        if not source.use_v6:
+            raise TopologyError(
+                f"policy: ingress router {policy.node!r} has 'use_v6: false'"
+            )
+        target = nodes.get(policy.to)
+        if target is None:
             raise TopologyError(
                 f"policy on {policy.node!r}: unknown destination {policy.to!r}"
             )
-        for segment in policy.through:
-            if segment in known:
+        if not target.use_v6:
+            raise TopologyError(
+                f"policy on {policy.node!r}: destination {policy.to!r} has "
+                "'use_v6: false'"
+            )
+        for index, waypoint in enumerate(policy.via):
+            if waypoint in routers:
+                ends = [
+                    sid
+                    for sid in routers[waypoint].sids
+                    if sid.behavior == "end"
+                ]
+                if len(ends) != 1:
+                    raise TopologyError(
+                        f"policy on {policy.node!r}: via[{index}] {waypoint!r} "
+                        "is a router without exactly one 'end' SID"
+                    )
                 continue
+            if waypoint in nodes:
+                raise TopologyError(
+                    f"policy on {policy.node!r}: via[{index}] {waypoint!r} is "
+                    "a host; hosts cannot be used as SRv6 waypoints"
+                )
             try:
-                IPv6Address(segment)
+                prefix = IPv6Network(waypoint)
             except ValueError as exc:
                 raise TopologyError(
-                    f"policy on {policy.node!r}: segment {segment!r} is neither a node name nor an IPv6 address"
+                    f"policy on {policy.node!r}: via[{index}] {waypoint!r} is "
+                    "neither a router name nor an IPv6 SID"
                 ) from exc
+            if prefix.prefixlen != 128:
+                raise TopologyError(
+                    f"policy on {policy.node!r}: via[{index}] SID "
+                    f"{waypoint!r} must be a /128 prefix"
+                )
+            if prefix.network_address not in sid_addresses:
+                raise TopologyError(
+                    f"policy on {policy.node!r}: via[{index}] SID "
+                    f"{waypoint!r} is not defined in the topology"
+                )
+
+        # The terminal SID is the delivery instruction (end.dx6, or the
+        # destination router's own 'end' SID): everything after it would never
+        # be executed, and naming it early duplicates it because the controller
+        # appends it unless it is already last.  Reject that spelling instead
+        # of silently installing a list that delivers immediately.
+        terminal = _terminal_address(topology, routers, policy)
+        if terminal is not None:
+            last = len(policy.via) - 1
+            for index, waypoint in enumerate(policy.via):
+                if index == last:
+                    continue
+                address = _via_address(routers, waypoint)
+                if address is not None and address == terminal:
+                    raise TopologyError(
+                        f"policy on {policy.node!r}: via[{index}] {waypoint!r} "
+                        f"is the terminal SID that delivers to {policy.to!r}; it "
+                        "must be the last waypoint (or omitted, it is appended "
+                        "automatically)"
+                    )
 
 
 def load_topology(path: Path) -> Topology:
@@ -381,38 +552,70 @@ def load_topology(path: Path) -> Topology:
 # --------------------------------------------------------------------------- #
 # ipmininet topology
 # --------------------------------------------------------------------------- #
+class YamlRouterConfig(RouterConfig):
+    """Router config with a real OSPFv3 on/off switch.
+
+    ``BasicRouterConfig`` appends OSPFv3 automatically whenever ``use_v6`` is
+    set, so ``ospf6: false`` cannot be expressed with it; simply skipping the
+    registration would leave the stock ipmininet OSPFv3 template in place,
+    which FRR 10 rejects.  This config builds the daemon list itself and only
+    registers OSPFv3 -- always with the patched template -- when asked.
+    """
+
+    def __init__(
+        self,
+        node: Any,
+        daemons: Sequence[Any] = (),
+        additional_daemons: Sequence[Any] = (),
+        ospf6: bool = True,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        selected = list(daemons)
+        if node.use_v4:
+            selected.append(OSPF)
+        if node.use_v6 and ospf6:
+            selected.append((OSPF6, {"template_lookup": OSPF6_TEMPLATES}))
+        selected.extend(additional_daemons)
+        super().__init__(node, daemons=selected, *args, **kwargs)
+
+
 class YamlSRv6Topo(IPTopo):
     def __init__(self, topology: Topology, *args: object, **kwargs: object) -> None:
         self.topology = topology
-        self.sid_tables: dict[str, LocalSIDTable] = {}
         super().__init__(*args, **kwargs)
 
     def build(self, *args: object, **kwargs: object) -> None:
         for host in self.topology.hosts:
-            self.addHost(host.name, use_v6=host.use_v6)
+            self.addHost(host.name, use_v4=host.use_v4, use_v6=host.use_v6)
         for router in self.topology.routers:
+            config = (YamlRouterConfig, {"ospf6": router.ospf6})
             if router.loopback is not None:
                 self.addRouter(
-                    router.name, use_v6=router.use_v6, lo_addresses=[router.loopback]
+                    router.name,
+                    use_v4=router.use_v4,
+                    use_v6=router.use_v6,
+                    lo_addresses=[router.loopback],
+                    config=config,
                 )
             else:
-                self.addRouter(router.name, use_v6=router.use_v6)
-            if router.ospf6:
-                self.addDaemon(router.name, OSPF6, template_lookup=OSPF6_TEMPLATES)
+                self.addRouter(
+                    router.name,
+                    use_v4=router.use_v4,
+                    use_v6=router.use_v6,
+                    config=config,
+                )
         for link in self.topology.links:
             self.addLink(link.nodes[0], link.nodes[1], **link.options)
         super().build(*args, **kwargs)
 
     def post_build(self, net: IPNet) -> None:
-        for policy in self.topology.policies:
-            SRv6Encap(
-                net=net,
-                node=policy.node,
-                to=policy.to,
-                through=list(policy.through),
-                mode=policy.mode,
-                cost=policy.cost,
-            )
+        # Policies are owned by the in-process controller; post_build only
+        # installs the local SID endpoints and enables SRH processing.  The
+        # sysctls have to be registered before net.start(), which is why
+        # enable_srv6 lives here and not in the controller.
+        for node in (*net.routers, *net.hosts):
+            enable_srv6(node)
 
         for router in self.topology.routers:
             if not router.sids:
@@ -422,7 +625,6 @@ class YamlSRv6Topo(IPTopo):
                 net[router.name],
                 matching=[IPv6Network(router.loopback, strict=False)],
             )
-            self.sid_tables[router.name] = table
             for sid in router.sids:
                 self._install_sid(net, router.name, table, sid)
         super().post_build(net)
@@ -517,10 +719,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(_summary(topology))
         return 0
 
+    # Import the controller before starting the lab: a missing dependency must
+    # not leave Mininet namespaces behind.
+    from srctl.models import ControllerError
+    from srctl.runtime import ControllerRuntime
+
     net = IPNet(topo=YamlSRv6Topo(topology))
+    try:
+        controller = ControllerRuntime(net, topology)
+    except ControllerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     net.start()
-    IPCLI(net)
-    net.stop()
+    try:
+        controller.start()
+        IPCLI(net)
+    finally:
+        controller.stop()
+        net.stop()
     return 0
 
 

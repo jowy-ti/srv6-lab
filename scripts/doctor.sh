@@ -36,6 +36,11 @@ if [[ -x ${VENV_PYTHON} ]]; then
     else
         fail "cannot import ipmininet/mininet/yaml from ${VENV} (run: make setup)"
     fi
+    if "${VENV_PYTHON}" -c 'import networkx, pyroute2, pydantic' >/dev/null 2>&1; then
+        ok "controller imports (networkx, pyroute2, pydantic)"
+    else
+        fail "cannot import the controller dependencies from ${VENV} (run: make setup)"
+    fi
 else
     fail "no venv at ${VENV} (run: make setup)"
 fi
@@ -57,6 +62,34 @@ if command -v mnexec >/dev/null 2>&1; then
     ok "mnexec: $(command -v mnexec)"
 else
     fail "mnexec not on PATH (install mininet)"
+fi
+
+# --- Packet inspection ------------------------------------------------------ #
+# The SRH exercise captures traffic inside a Mininet node and inspects it with
+# Wireshark.  `xterm` opens a terminal inside the node namespace; it needs an X
+# display, so a headless VM can still use tcpdump + a pcap opened elsewhere.
+if command -v wireshark >/dev/null 2>&1; then
+    ok "wireshark: $(command -v wireshark)"
+else
+    fail "wireshark not on PATH (install wireshark)"
+fi
+
+if command -v xterm >/dev/null 2>&1; then
+    ok "xterm: $(command -v xterm)"
+else
+    fail "xterm not on PATH (install xterm)"
+fi
+
+if command -v traceroute >/dev/null 2>&1; then
+    ok "traceroute: $(command -v traceroute)"
+else
+    fail "traceroute not on PATH (install traceroute)"
+fi
+
+if [[ -n ${DISPLAY:-} ]]; then
+    ok "DISPLAY is set (${DISPLAY})"
+else
+    skip "DISPLAY is not set; use tcpdump + Wireshark or a graphical session"
 fi
 
 # --- FRR -------------------------------------------------------------------- #
@@ -145,10 +178,16 @@ fi
 
 # --- topology --------------------------------------------------------------- #
 if [[ -x ${VENV_PYTHON} ]]; then
-    if "${VENV_PYTHON}" "${ENTRYPOINT}" --check >/dev/null 2>&1; then
-        ok "topology parses (topologies/srv6.yaml)"
+    topology_name=topologies/srv6.yaml
+    topology_file=${REPO_ROOT}/${topology_name}
+    if [[ ! -f ${topology_file} ]]; then
+        topology_name=topologies/srv6_lab1.yaml
+        topology_file=${REPO_ROOT}/${topology_name}
+    fi
+    if "${VENV_PYTHON}" "${ENTRYPOINT}" --check "${topology_file}" >/dev/null 2>&1; then
+        ok "topology parses (${topology_name})"
     else
-        fail "topology does not parse (run: make check)"
+        fail "topology does not parse (run: make check ARGS=${topology_name})"
     fi
 fi
 
