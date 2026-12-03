@@ -45,25 +45,32 @@ optional.
 ```yaml
 hosts:
   - name: h1                       # use_v4 (default false), use_v6 (default true)
+  - name: h2
 
 routers:
   - name: sr1
     loopback: 2001:db8:1::1/64     # locator; required when the router has sids
-    ospf6: true                    # optional, default true
     sids:                          # optional local SIDs
       - address: 2001:db8:1::10    # /128, must fall inside the loopback locator
         behavior: end.dx6          # end | end.x | end.dx6 (default: end.dx6)
         to: h1                     # required for end.x/end.dx6, not allowed for end
 
+  - name: sr2
+    loopback: 2001:db8:2::1/64                     
+    sids:                          
+      - address: 2001:db8:2::10    
+        behavior: end.dx6          
+        to: h2
+
 links:
   - [h1, sr1]                                    # simple link
-  - {nodes: [sr1, r2], options: {igp_metric: 5}}  # link with ipmininet options
+  - [sr1, sr2]
+  - [sr2, h2]
 
 policies:                          # optional SRv6 encapsulation policies
   - node: sr1                      # ingress router
     to: h2                         # destination node
-    via: [sr4]                     # waypoints: router names or SID literals
-    mode: encap                    # encap | inline (default: encap)
+    via: [2001:db8:2::10]                     # waypoints: router names or SID literals
 ```
 
 **Fields**
