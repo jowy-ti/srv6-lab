@@ -1,4 +1,15 @@
 #!/usr/bin/env bash
+#
+# Bootstrap a machine for the sdn-cnanm SRv6 lab.
+#
+# Run as the user that will operate the lab (NOT as root; the script sudo's
+# only for the steps that need it, so the Python venv stays owned by you):
+#
+#   ./scripts/setup.sh              # OS packages + venv + sudoers rule
+#   ./scripts/setup.sh --dry-run    # print what would be done
+#   ./scripts/setup.sh --runtime-only
+#                                   # skip the dev tooling (pyright/MCP/pytest)
+#
 # Idempotent: re-running it is a no-op on a machine already set up.
 #
 # What it does:

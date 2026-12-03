@@ -2,8 +2,11 @@
 #
 # Preflight checks for the sdn-cnanm SRv6 lab.
 #
-# Answers "is this machine ready to run the lab?"
-
+# Answers "is this machine ready to run the lab?" without starting it.  Every
+# check is read-only and runs unprivileged; sudo configuration is not checked.
+# Exits non-zero if any check fails.
+#
+#   ./scripts/doctor.sh      or:  make doctor
 set -uo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
