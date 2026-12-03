@@ -1,5 +1,3 @@
-# Convenience targets for the sdn-cnanm SRv6 lab.
-#
 #   make setup     one-time bootstrap (OS packages, .venv, sudoers rule)
 #   make check     parse/validate a topology (default: topologies/srv6.yaml;
 #                  pass another file with ARGS=<file>)
@@ -15,11 +13,6 @@ VENV := $(REPO_ROOT)/.venv
 VENV_PYTHON := $(VENV)/bin/python
 ENTRYPOINT := $(REPO_ROOT)/src/net_topology_yaml.py
 
-# `clean` deliberately uses exactly this absolute, argument-free command line,
-# and so does `run` unless ARGS is set: /etc/sudoers.d/net_topology matches the
-# exact argv, so passing ARGS on such a host makes sudo prompt for a password
-# (see AGENTS.md).  `check` takes an optional topology via ARGS too and never
-# needs root.
 .PHONY: help setup deps check test srctl smoke run clean doctor
 
 help:
