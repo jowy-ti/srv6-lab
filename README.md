@@ -80,7 +80,7 @@ policies:                          # optional SRv6 encapsulation policies
 | `hosts[]`    | `name`, `use_v4`, `use_v6`                                  |
 | `routers[]`  | `name`, `use_v4`, `use_v6`, `loopback`, `ospf6`, `sids`      |
 | `sids[]`     | `address`, `behavior`, `to`                                 |
-| `links[]`    | `[a, b]` or `{nodes: [a, b], options: {…}}`                  |
+| `links[]`    | `[a, b]`                 |
 | `policies[]` | `node`, `to`, `via`, `mode`                                 |
 
 **Key rules:**
